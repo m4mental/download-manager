@@ -66,8 +66,22 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch { repo.updateSettings(newSettings) }
     }
 
-    fun addDownload(url: String, fileName: String, threads: Int, audioUrl: String? = null, originalUrl: String? = null) {
-        repo.addDownloadAsync(url = url, fileName = fileName, threads = threads, audioUrl = audioUrl, originalUrl = originalUrl)
+    fun addDownload(
+        url: String,
+        fileName: String,
+        threads: Int,
+        audioUrl: String? = null,
+        originalUrl: String? = null,
+        overwriteExisting: Boolean = false
+    ) {
+        repo.addDownloadAsync(
+            url = url,
+            fileName = fileName,
+            threads = threads,
+            audioUrl = audioUrl,
+            originalUrl = originalUrl,
+            overwriteExisting = overwriteExisting
+        )
     }
 
     fun addBatchDownloads(urls: List<String>, threads: Int) {

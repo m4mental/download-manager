@@ -210,8 +210,10 @@ class DownloadStore private constructor(private val context: Context) {
         partProgress: List<Float> = emptyList(),
         forceReset: Boolean = false
     ) {
+        ensureLoaded()
         var finalDownloaded = downloaded
         var finalPartProgress = partProgress
+        var shouldPersist = false
         _downloadsState.update { current ->
             current.map {
                 if (it.id == id) {
@@ -220,9 +222,10 @@ class DownloadStore private constructor(private val context: Context) {
                         it.status == DownloadStatus.COMPLETED ||
                         it.status == DownloadStatus.FAILED
                     ) {
-                        finalDownloaded = downloaded
-                        it.copy(downloadedSize = downloaded, speed = 0L)
+                        // Terminal states must not be overwritten in memory (matches SQLite guard)
+                        it
                     } else {
+                        shouldPersist = true
                         // Monotonic progress guarantee: downloadedSize and progress should NEVER drop backwards
                         // during active DOWNLOADING due to out-of-order coroutine callbacks or temporary chunk retries.
                         finalDownloaded = if (forceReset) {
@@ -255,25 +258,29 @@ class DownloadStore private constructor(private val context: Context) {
             }
         }
 
-        // Direct atomic update to SQLite row via sequential single-threaded dispatcher
-        scope.launch(dbDispatcher) {
-            dbHelper.updateProgress(id, finalDownloaded, speed, status, finalPartProgress)
+        if (shouldPersist) {
+            // Direct atomic update to SQLite row via sequential single-threaded dispatcher
+            scope.launch(dbDispatcher) {
+                dbHelper.updateProgress(id, finalDownloaded, speed, status, finalPartProgress)
+            }
         }
     }
 
     suspend fun updateTotalSize(id: Long, totalSize: Long) {
         ensureLoaded()
+        var persistedTotal = totalSize
         _downloadsState.update { current ->
             current.map {
                 if (it.id == id) {
                     val safeTotal = if (totalSize > 0 && it.downloadedSize > 0) {
                         maxOf(totalSize, it.downloadedSize)
                     } else totalSize
+                    persistedTotal = safeTotal
                     it.copy(totalSize = safeTotal)
                 } else it
             }
         }
-        scope.launch(dbDispatcher) { dbHelper.updateTotalSize(id, totalSize) }
+        scope.launch(dbDispatcher) { dbHelper.updateTotalSize(id, persistedTotal) }
     }
 
     suspend fun updateTransferDetails(

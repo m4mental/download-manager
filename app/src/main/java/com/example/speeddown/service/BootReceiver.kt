@@ -53,12 +53,21 @@ class BootReceiver : BroadcastReceiver() {
 
     private fun postBootResumeNotification(context: Context, resumeAllIntent: Intent) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        val pendingIntent = PendingIntent.getService(
-            context,
-            2001,
-            resumeAllIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val pendingIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(
+                context,
+                2001,
+                resumeAllIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        } else {
+            PendingIntent.getService(
+                context,
+                2001,
+                resumeAllIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
         val openIntent = PendingIntent.getActivity(
             context,
             0,

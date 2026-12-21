@@ -8,7 +8,7 @@ enum class DownloadStatus {
 
 @Serializable
 data class DownloadItem(
-    val id: Long = System.currentTimeMillis(),
+    val id: Long = nextId(),
     val url: String,
     val fileName: String,
     val filePath: String,
@@ -33,6 +33,11 @@ data class DownloadItem(
     val lastModified: String? = null,
     val actualThreads: Int? = null
 ) {
+    companion object {
+        private val idSequence = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+        fun nextId(): Long = idSequence.updateAndGet { prev -> maxOf(prev + 1L, System.currentTimeMillis()) }
+    }
+
     val progress: Float
         get() = when {
             isHls && partProgress.isNotEmpty() -> partProgress.first().coerceIn(0f, 1f)

@@ -71,9 +71,20 @@ class DownloadService : Service() {
         }
         val connectionPool = okhttp3.ConnectionPool(250, 5, TimeUnit.MINUTES)
 
+        val browserSettingsStore = com.example.speeddown.data.BrowserSettingsStore.getInstance(this)
+        val dynamicDns = object : okhttp3.Dns {
+            override fun lookup(hostname: String): List<java.net.InetAddress> {
+                val bs = browserSettingsStore.getSnapshot()
+                val custom = bs.customDnsHost.ifBlank { bs.customDnsIp }
+                return com.example.speeddown.engine.SecureDnsHelper
+                    .createOkHttpDns(bs.dnsProvider, custom)
+                    .lookup(hostname)
+            }
+        }
+
         // Initialize OkHttpClient without blocking main thread via runBlocking
         val client = OkHttpClient.Builder()
-            .dns(okhttp3.Dns.SYSTEM)
+            .dns(dynamicDns)
             .dispatcher(dispatcher)
             .connectionPool(connectionPool)
             .connectTimeout(30, TimeUnit.SECONDS)
@@ -100,8 +111,18 @@ class DownloadService : Service() {
                 override fun onAvailable(network: android.net.Network) {
                     super.onAvailable(network)
                     serviceScope.launch {
-                        // Network is back: auto-resume any queued or interrupted downloads
+                        // Network is back: auto-resume any queued downloads
                         checkAndStartNextQueued()
+                    }
+                }
+
+                override fun onCapabilitiesChanged(
+                    network: android.net.Network,
+                    networkCapabilities: android.net.NetworkCapabilities
+                ) {
+                    super.onCapabilitiesChanged(network, networkCapabilities)
+                    if (networkCapabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) {
+                        serviceScope.launch { checkAndStartNextQueued() }
                     }
                 }
             }
@@ -119,9 +140,11 @@ class DownloadService : Service() {
         when (action) {
             ACTION_START -> {
                 if (id != -1L) startDownload(id)
+                else serviceScope.launch { updateActiveNotification() }
             }
             ACTION_RESUME -> {
                 if (id != -1L) resumeDownload(id)
+                else serviceScope.launch { updateActiveNotification() }
             }
             ACTION_RESUME_ALL -> {
                 serviceScope.launch {
@@ -138,9 +161,6 @@ class DownloadService : Service() {
             ACTION_PAUSE -> {
                 if (id != -1L) {
                     serviceScope.launch {
-                        downloader.pauseDownload(id)
-                        hlsDownloader.pauseHls(id)
-                        torrentEngine.pauseTorrent(id)
                         downloader.pauseAndJoinDownload(id)
                         hlsDownloader.pauseAndJoinHls(id)
                         torrentEngine.cancelAndJoinTorrent(id)
@@ -148,14 +168,13 @@ class DownloadService : Service() {
                         updateActiveNotification()
                         checkAndStartNextQueued()
                     }
+                } else {
+                    serviceScope.launch { updateActiveNotification() }
                 }
             }
             ACTION_CANCEL -> {
                 if (id != -1L) {
                     serviceScope.launch {
-                        downloader.cancelDownload(id)
-                        hlsDownloader.cancelHls(id)
-                        torrentEngine.cancelTorrent(id)
                         downloader.cancelAndJoinDownload(id)
                         hlsDownloader.cancelAndJoinHls(id)
                         torrentEngine.cancelAndJoinTorrent(id)
@@ -164,7 +183,7 @@ class DownloadService : Service() {
                         checkAndStartNextQueued()
                     }
                 } else {
-                    updateActiveNotification()
+                    serviceScope.launch { updateActiveNotification() }
                 }
             }
             else -> {
@@ -221,12 +240,21 @@ class DownloadService : Service() {
         val resumeIntent = Intent(this, DownloadService::class.java).apply {
             action = ACTION_RESUME_ALL
         }
-        val resumePendingIntent = PendingIntent.getService(
-            this,
-            9999,
-            resumeIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val resumePendingIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(
+                this,
+                9999,
+                resumeIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        } else {
+            PendingIntent.getService(
+                this,
+                9999,
+                resumeIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
         val openIntent = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java),
@@ -253,21 +281,23 @@ class DownloadService : Service() {
     private fun checkAndStartNextQueued() {
         serviceScope.launch {
             val settings = store.getSettingsSnapshot()
-            val active = store.getActiveDownloads().count()
-            if (settings.maxConcurrent == 0 || active < settings.maxConcurrent) {
-                val nextQueued = store.getAll().firstOrNull { it.status == DownloadStatus.QUEUED }
-                if (nextQueued != null) {
-                    startDownload(nextQueued.id)
-                }
+            if (settings.wifiOnly && !isWifiConnected()) return@launch
+            val all = store.getAll()
+            val activeCount = all.count { it.status == DownloadStatus.DOWNLOADING }
+            val availableSlots = if (settings.maxConcurrent == 0) Int.MAX_VALUE else (settings.maxConcurrent - activeCount)
+            if (availableSlots <= 0) return@launch
+            val nextBatch = all.filter { it.status == DownloadStatus.QUEUED }.take(availableSlots)
+            for (nextQueued in nextBatch) {
+                startDownload(nextQueued.id)
             }
         }
     }
 
     private fun startDownload(downloadId: Long) {
         serviceScope.launch {
-            val item = store.getById(downloadId) ?: return@launch
-            // If already cancelled or paused, do not initiate download
-            if (item.status == DownloadStatus.CANCELLED || item.status == DownloadStatus.PAUSED) {
+            val item = store.getById(downloadId)
+            if (item == null || item.status == DownloadStatus.CANCELLED || item.status == DownloadStatus.PAUSED) {
+                updateActiveNotification()
                 return@launch
             }
 
@@ -309,6 +339,9 @@ class DownloadService : Service() {
                         hlsDownloader.pauseHls(downloadId)
                         torrentEngine.pauseTorrent(downloadId)
                         updateActiveNotification()
+                        return@launch
+                    }
+                    if (currentItem.status != DownloadStatus.DOWNLOADING) {
                         return@launch
                     }
                     store.updateProgress(downloadId, downloaded, speed, DownloadStatus.DOWNLOADING, parts)
@@ -408,8 +441,24 @@ class DownloadService : Service() {
                 speed = firstActive.speed
             )
         } else {
-            // Active is empty but queued downloads exist - trigger execution
-            checkAndStartNextQueued()
+            val settings = store.getSettingsSnapshot()
+            if (settings.wifiOnly && !isWifiConnected()) {
+                releaseWakeLock()
+                nm.notify(
+                    NOTIFICATION_ID,
+                    buildNotification(
+                        downloadId = -1L,
+                        title = "SpeedDown",
+                        text = "${queued.size} queued • Waiting for Wi-Fi",
+                        progress = 0,
+                        total = 0,
+                        ongoing = false
+                    )
+                )
+            } else {
+                // Active is empty but queued downloads exist - trigger execution
+                checkAndStartNextQueued()
+            }
         }
     }
 
@@ -471,12 +520,21 @@ class DownloadService : Service() {
                 action = ACTION_CANCEL
                 putExtra(EXTRA_DOWNLOAD_ID, downloadId)
             }
-            val cancelPendingIntent = PendingIntent.getService(
-                this,
-                (downloadId and 0x7FFFFFFF).toInt(),
-                cancelIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
+            val cancelPendingIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                PendingIntent.getForegroundService(
+                    this,
+                    (downloadId and 0x7FFFFFFF).toInt(),
+                    cancelIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            } else {
+                PendingIntent.getService(
+                    this,
+                    (downloadId and 0x7FFFFFFF).toInt(),
+                    cancelIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            }
             builder.addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
                 "Cancel",

@@ -156,7 +156,14 @@ object BrowserSessionManager {
     fun saveSession(context: Context) {
         try {
             val nonIncognitoTabs = tabs.filter { !it.isIncognito }
-            if (nonIncognitoTabs.isEmpty()) return
+            if (nonIncognitoTabs.isEmpty()) {
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove(KEY_TABS_JSON)
+                    .remove(KEY_ACTIVE_TAB_ID)
+                    .apply()
+                return
+            }
 
             val arr = org.json.JSONArray()
             nonIncognitoTabs.forEach { tab ->
@@ -1176,7 +1183,15 @@ fun BrowserScreen(
 
                         val activeSession = currentTab.geckoTabSession?.session
                         if (activeSession != null && gView.session !== activeSession) {
+                            if (gView.session != null) {
+                                gView.releaseSession()
+                            }
                             gView.setSession(activeSession)
+                        }
+                    },
+                    onRelease = { gView ->
+                        if (gView.session != null) {
+                            gView.releaseSession()
                         }
                     }
                 )
@@ -1272,6 +1287,7 @@ fun BrowserScreen(
                                         it.webView = null
                                     }
                                     tabs.removeAll { it.id != activeTabId }
+                                    BrowserSessionManager.saveSession(context)
                                 }
                             ) {
                                 Text("Close Others", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
@@ -1350,6 +1366,7 @@ fun BrowserScreen(
                                                 activeTabId = tabs[next].id
                                                 inputUrl = if (tabs[next].url == "speeddown://home") "" else tabs[next].url
                                             }
+                                            BrowserSessionManager.saveSession(context)
                                         },
                                         modifier = Modifier.size(24.dp)
                                     ) {

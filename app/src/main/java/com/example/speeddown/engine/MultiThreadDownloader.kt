@@ -50,11 +50,14 @@ class MultiThreadDownloader(
             val job = activeJobs[downloadId]
             job?.cancel()
             job?.join()
-            activeJobs.remove(downloadId, job)
-            activeOwnershipTokens.remove(downloadId)
-            cancelFlags.remove(downloadId)
-            pauseFlags.remove(downloadId)
-            activeCalls.remove(downloadId)
+            if (job == null || activeJobs.remove(downloadId, job)) {
+                if (activeJobs[downloadId] == null) {
+                    activeOwnershipTokens.remove(downloadId)
+                    cancelFlags.remove(downloadId)
+                    pauseFlags.remove(downloadId)
+                    activeCalls.remove(downloadId)
+                }
+            }
         }
 
         suspend fun pauseAndJoin(downloadId: Long) {
@@ -63,11 +66,14 @@ class MultiThreadDownloader(
             val job = activeJobs[downloadId]
             job?.cancel()
             job?.join()
-            activeJobs.remove(downloadId, job)
-            activeOwnershipTokens.remove(downloadId)
-            cancelFlags.remove(downloadId)
-            pauseFlags.remove(downloadId)
-            activeCalls.remove(downloadId)
+            if (job == null || activeJobs.remove(downloadId, job)) {
+                if (activeJobs[downloadId] == null) {
+                    activeOwnershipTokens.remove(downloadId)
+                    cancelFlags.remove(downloadId)
+                    pauseFlags.remove(downloadId)
+                    activeCalls.remove(downloadId)
+                }
+            }
         }
 
         fun cancelOngoingCalls(downloadId: Long) {
@@ -259,7 +265,6 @@ class MultiThreadDownloader(
         cancelFlags[downloadId]?.set(true)
         cancelOngoingCalls(downloadId)
         activeJobs[downloadId]?.cancel()
-        activeJobs.remove(downloadId)
     }
 
     class RangedRequestReturned200Exception : IOException("Ranged request returned 200 OK - restarting single-threaded from zero")
@@ -611,7 +616,12 @@ class MultiThreadDownloader(
 
                 val rawTotal = baseDownloaded + currentStream
                 val safeTotal = maxReported.updateAndGet { prev -> maxOf(prev, rawTotal) }
-                val reportedTotal = if (contentLength > 0) minOf(safeTotal, contentLength) else safeTotal
+                val progressCap = when {
+                    totalSizeForProgress > 0 -> totalSizeForProgress
+                    contentLength > 0 -> baseDownloaded + contentLength
+                    else -> -1L
+                }
+                val reportedTotal = if (progressCap > 0) minOf(safeTotal, progressCap) else safeTotal
                 onProgress(reportedTotal, smoothedSpeed.coerceAtLeast(0L), parts)
             }
         }
@@ -638,25 +648,39 @@ class MultiThreadDownloader(
                     val myTracker = trackers[i]
                     async(downloadDispatcher) {
                         try {
-                            downloadPart(
-                                downloadId = downloadId,
-                                url = url,
-                                partFile = myTracker.partFile,
-                                chunkStart = myTracker.chunkStart,
-                                chunkEnd = myTracker.chunkEnd,
-                                partProgressBytes = myTracker.partProgressBytes,
-                                totalDownloaded = streamDownloaded,
-                                speedLimitKbps = speedLimitKbps,
-                                threadCount = threadCount,
-                                cancelFlag = cancelFlag,
-                                pauseFlag = pauseFlag,
-                                useRange = acceptsRanges && myTracker.chunkEnd > 0,
-                                validator = validator,
-                                activeThreadsCount = activeThreadsCount,
-                                dynamicEndSupplier = { myTracker.chunkEnd }
-                            )
+                            var done = false
+                            while (!done && !cancelFlag.get() && !pauseFlag.get()) {
+                                downloadPart(
+                                    downloadId = downloadId,
+                                    url = url,
+                                    partFile = myTracker.partFile,
+                                    chunkStart = myTracker.chunkStart,
+                                    chunkEnd = myTracker.chunkEnd,
+                                    partProgressBytes = myTracker.partProgressBytes,
+                                    totalDownloaded = streamDownloaded,
+                                    speedLimitKbps = speedLimitKbps,
+                                    threadCount = threadCount,
+                                    cancelFlag = cancelFlag,
+                                    pauseFlag = pauseFlag,
+                                    useRange = acceptsRanges && myTracker.chunkEnd > 0,
+                                    validator = validator,
+                                    activeThreadsCount = activeThreadsCount,
+                                    dynamicEndSupplier = { myTracker.chunkEnd }
+                                )
+                                synchronized(myTracker) {
+                                    val expected = if (acceptsRanges && myTracker.chunkEnd > 0) {
+                                        myTracker.chunkEnd - myTracker.chunkStart + 1
+                                    } else -1L
+                                    if (cancelFlag.get() || pauseFlag.get() || expected <= 0 || myTracker.partFile.length() >= expected) {
+                                        myTracker.isCompleted.set(true)
+                                        done = true
+                                    }
+                                }
+                            }
                         } finally {
-                            myTracker.isCompleted.set(true)
+                            synchronized(myTracker) {
+                                myTracker.isCompleted.set(true)
+                            }
                             activeThreadsCount.decrementAndGet()
                         }
 
@@ -729,18 +753,37 @@ class MultiThreadDownloader(
                                         delay(50L)
                                     }
                                     val expectedCandidateLowerBytes = helperStart - candidate.chunkStart
-                                    if (!cancelFlag.get() && !pauseFlag.get() &&
-                                        candidate.partFile.exists() && candidate.partFile.length() == expectedCandidateLowerBytes) {
-                                        appendFile(helperFile, candidate.partFile)
-                                        candidate.partProgressBytes.set(candidate.partFile.length())
-                                        candidate.chunkEnd = originalCandidateEnd
+                                    if (!cancelFlag.get() && !pauseFlag.get()) {
+                                        if (candidate.partFile.exists() && candidate.partFile.length() == expectedCandidateLowerBytes) {
+                                            appendFile(helperFile, candidate.partFile)
+                                            candidate.partProgressBytes.set(candidate.partFile.length())
+                                            synchronized(candidate) {
+                                                candidate.chunkEnd = originalCandidateEnd
+                                            }
+                                        } else if (candidate.partFile.length() < originalCandidateEnd - candidate.chunkStart + 1) {
+                                            if (helperFile.exists()) helperFile.delete()
+                                            streamDownloaded.addAndGet(-helperProgress.get())
+                                            throw IOException("Work-stealing merge mismatch for part ${candidate.partIndex}")
+                                        }
                                     }
                                     if (helperFile.exists()) helperFile.delete()
                                 } else {
                                     if (helperFile.exists()) helperFile.delete()
-                                    if (!candidate.isCompleted.get()) {
-                                        candidate.chunkEnd = originalCandidateEnd
-                                        candidate.isBeingHelped.set(false)
+                                    streamDownloaded.addAndGet(-helperProgress.get())
+                                    var candidateAlreadyExited = false
+                                    synchronized(candidate) {
+                                        if (!candidate.isCompleted.get()) {
+                                            candidate.chunkEnd = originalCandidateEnd
+                                            candidate.isBeingHelped.set(false)
+                                        } else {
+                                            candidateAlreadyExited = true
+                                        }
+                                    }
+                                    if (candidateAlreadyExited && !cancelFlag.get() && !pauseFlag.get()) {
+                                        val fullExpected = originalCandidateEnd - candidate.chunkStart + 1
+                                        if (!candidate.partFile.exists() || candidate.partFile.length() < fullExpected) {
+                                            throw IOException("Work-stealing helper failed after candidate exited for part ${candidate.partIndex}")
+                                        }
                                     }
                                 }
                             }
@@ -772,8 +815,8 @@ class MultiThreadDownloader(
             return false
         }
 
-        // All parts completed successfully! Merge parts into target file.
-        mergeParts(targetFile, filePath, threadCount)
+        // All parts completed successfully! Merge parts into target file with strict size verification.
+        mergeParts(targetFile, filePath, threadCount, contentLength)
         return true
     }
 
@@ -921,16 +964,33 @@ class MultiThreadDownloader(
         }
     }
 
-    private fun mergeParts(targetFile: File, filePath: String, threadCount: Int) {
+    private fun mergeParts(targetFile: File, filePath: String, threadCount: Int, expectedContentLength: Long = -1L) {
         if (threadCount == 1) {
             val singlePart = getPartFile(filePath, 0, 1)
-            if (singlePart.exists()) {
-                val published = publishSinglePart(singlePart, targetFile)
-                if (!published) {
-                    throw IOException("Failed to publish single-part download to ${targetFile.name}")
-                }
+            if (!singlePart.exists()) {
+                throw IOException("Missing part file for single-part download: ${singlePart.name}")
+            }
+            if (expectedContentLength > 0 && singlePart.length() != expectedContentLength) {
+                throw IOException("Incomplete single-part download: ${singlePart.length()} of $expectedContentLength bytes")
+            }
+            val published = publishSinglePart(singlePart, targetFile)
+            if (!published) {
+                throw IOException("Failed to publish single-part download to ${targetFile.name}")
             }
             return
+        }
+
+        // Verify all parts exist before destroying any existing target or deleting parts
+        var totalPartsSize = 0L
+        for (i in 0 until threadCount) {
+            val pFile = getPartFile(filePath, i, threadCount)
+            if (!pFile.exists()) {
+                throw IOException("Missing part file $i of $threadCount: ${pFile.name}")
+            }
+            totalPartsSize += pFile.length()
+        }
+        if (expectedContentLength > 0 && totalPartsSize != expectedContentLength) {
+            throw IOException("Incomplete multi-part download: $totalPartsSize of $expectedContentLength bytes")
         }
 
         if (targetFile.exists()) targetFile.delete()
@@ -938,14 +998,16 @@ class MultiThreadDownloader(
         BufferedOutputStream(rawOut, 512 * 1024).use { outputStream ->
             for (i in 0 until threadCount) {
                 val pFile = getPartFile(filePath, i, threadCount)
-                if (pFile.exists()) {
-                    pFile.inputStream().use { inputStream ->
-                        inputStream.copyTo(outputStream, bufferSize = 262144)
-                    }
-                    pFile.delete()
+                pFile.inputStream().use { inputStream ->
+                    inputStream.copyTo(outputStream, bufferSize = 262144)
                 }
+                pFile.delete()
             }
             outputStream.flush()
+        }
+        if (expectedContentLength > 0 && targetFile.length() != expectedContentLength) {
+            targetFile.delete()
+            throw IOException("Merged file size mismatch: ${targetFile.length()} of $expectedContentLength bytes")
         }
     }
 

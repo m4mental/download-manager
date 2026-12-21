@@ -22,6 +22,24 @@ object GeckoEngine {
     var installErrorMessage by mutableStateOf<String?>(null)
         private set
 
+    private fun resolveDohUri(settings: com.example.speeddown.data.BrowserSettings?): String? {
+        if (settings == null) return "https://cloudflare-dns.com/dns-query"
+        return when (settings.dnsProvider.lowercase()) {
+            "system" -> null
+            "cloudflare" -> "https://cloudflare-dns.com/dns-query"
+            "google" -> "https://dns.google/dns-query"
+            "adguard" -> "https://dns.adguard-dns.com/dns-query"
+            "quad9" -> "https://dns.quad9.net/dns-query"
+            "custom" -> {
+                val raw = settings.customDnsHost.ifBlank { settings.customDnsIp }.trim()
+                if (raw.isEmpty()) null
+                else if (raw.startsWith("https://", ignoreCase = true)) raw
+                else "https://$raw/dns-query"
+            }
+            else -> "https://cloudflare-dns.com/dns-query"
+        }
+    }
+
     @Synchronized
     fun getOrCreateRuntime(context: Context): GeckoRuntime {
         if (runtime == null) {
@@ -54,21 +72,21 @@ object GeckoEngine {
                 settingsBuilder.allowInsecureConnections(GeckoRuntimeSettings.ALLOW_ALL)
             }
 
-            if (browserSettings?.dnsProvider?.equals("System", ignoreCase = true) == true) {
+            val dohUri = resolveDohUri(browserSettings)
+            if (dohUri == null) {
                 settingsBuilder.trustedRecursiveResolverMode(GeckoRuntimeSettings.TRR_MODE_OFF)
             } else {
-                val dohUri = when (browserSettings?.dnsProvider?.lowercase()) {
-                    "cloudflare" -> "https://cloudflare-dns.com/dns-query"
-                    "google" -> "https://dns.google/dns-query"
-                    "adguard" -> "https://dns.adguard-dns.com/dns-query"
-                    "quad9" -> "https://dns.quad9.net/dns-query"
-                    "custom" -> browserSettings.customDnsHost.let {
-                        if (it.startsWith("http")) it else "https://$it/dns-query"
-                    }
-                    else -> "https://cloudflare-dns.com/dns-query"
-                }
                 settingsBuilder.trustedRecursiveResolverMode(GeckoRuntimeSettings.TRR_MODE_ONLY)
                 settingsBuilder.trustedRecursiveResolverUri(dohUri)
+            }
+
+            if (browserSettings != null) {
+                settingsBuilder.automaticFontSizeAdjustment(false)
+                settingsBuilder.fontSizeFactor(browserSettings.textZoom / 100f)
+                settingsBuilder.preferredColorScheme(
+                    if (browserSettings.forceDarkMode) GeckoRuntimeSettings.COLOR_SCHEME_DARK
+                    else GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM
+                )
             }
 
             runtime = GeckoRuntime.create(context.applicationContext, settingsBuilder.build())
@@ -97,22 +115,20 @@ object GeckoEngine {
             }
             rt.settings.setAllowInsecureConnections(insecurePolicy)
 
-            if (settings.dnsProvider.equals("System", ignoreCase = true)) {
+            val dohUri = resolveDohUri(settings)
+            if (dohUri == null) {
                 rt.settings.setTrustedRecursiveResolverMode(GeckoRuntimeSettings.TRR_MODE_OFF)
             } else {
-                val dohUri = when (settings.dnsProvider.lowercase()) {
-                    "cloudflare" -> "https://cloudflare-dns.com/dns-query"
-                    "google" -> "https://dns.google/dns-query"
-                    "adguard" -> "https://dns.adguard-dns.com/dns-query"
-                    "quad9" -> "https://dns.quad9.net/dns-query"
-                    "custom" -> settings.customDnsHost.let {
-                        if (it.startsWith("http")) it else "https://$it/dns-query"
-                    }
-                    else -> "https://cloudflare-dns.com/dns-query"
-                }
                 rt.settings.setTrustedRecursiveResolverMode(GeckoRuntimeSettings.TRR_MODE_ONLY)
                 rt.settings.setTrustedRecursiveResolverUri(dohUri)
             }
+
+            rt.settings.setAutomaticFontSizeAdjustment(false)
+            rt.settings.setFontSizeFactor(settings.textZoom / 100f)
+            rt.settings.setPreferredColorScheme(
+                if (settings.forceDarkMode) GeckoRuntimeSettings.COLOR_SCHEME_DARK
+                else GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM
+            )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to update Gecko runtime settings", e)
         }

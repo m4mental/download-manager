@@ -29,6 +29,8 @@ import com.example.speeddown.theme.SpeedDownTheme
 class QuickDownloadActivity : ComponentActivity() {
 
     private val viewModel: DownloadViewModel by viewModels()
+    private var currentUrl by mutableStateOf("")
+    private var showYouTubeMode by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -46,8 +48,9 @@ class QuickDownloadActivity : ComponentActivity() {
             return
         }
 
-        val isYouTube = YouTubeExtractorEngine.isYouTubeUrl(targetUrl)
-        if (isYouTube) {
+        currentUrl = targetUrl
+        showYouTubeMode = YouTubeExtractorEngine.isYouTubeUrl(targetUrl)
+        if (showYouTubeMode) {
             viewModel.extractYouTubeMedia(targetUrl)
         }
 
@@ -67,14 +70,14 @@ class QuickDownloadActivity : ComponentActivity() {
                             ),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (isYouTube) {
+                        if (showYouTubeMode) {
                             YouTubeDownloadBottomSheet(
                                 viewModel = viewModel,
                                 onDismiss = { finish() }
                             )
                         } else {
                             AddDownloadDialog(
-                                initialUrl = targetUrl,
+                                initialUrl = currentUrl,
                                 onDismiss = { finish() },
                                 onAdd = { url, name, threads ->
                                     viewModel.addDownload(url, name, threads)
@@ -87,6 +90,8 @@ class QuickDownloadActivity : ComponentActivity() {
                                     finish()
                                 },
                                 onExtractYouTube = { ytUrl ->
+                                    currentUrl = ytUrl
+                                    showYouTubeMode = true
                                     viewModel.extractYouTubeMedia(ytUrl)
                                 }
                             )
@@ -102,7 +107,10 @@ class QuickDownloadActivity : ComponentActivity() {
         setIntent(intent)
         val targetUrl = extractUrlFromIntent(intent)
         if (!targetUrl.isNullOrBlank()) {
-            if (YouTubeExtractorEngine.isYouTubeUrl(targetUrl)) {
+            currentUrl = targetUrl
+            val isYt = YouTubeExtractorEngine.isYouTubeUrl(targetUrl)
+            showYouTubeMode = isYt
+            if (isYt) {
                 viewModel.extractYouTubeMedia(targetUrl)
             }
         }

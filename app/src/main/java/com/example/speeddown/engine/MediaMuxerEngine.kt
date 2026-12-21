@@ -182,7 +182,6 @@ object MediaMuxerEngine {
             var hasAudio = true
             var lastVideoTimeUs = -1L
             var lastAudioTimeUs = -1L
-            var muxerStopped = false
 
             // Strict timestamp interleaving to prevent buffer overflows and ensure monotonic presentation times
             while (hasVideo || hasAudio) {

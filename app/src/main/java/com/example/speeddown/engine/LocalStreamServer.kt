@@ -150,7 +150,7 @@ class LocalStreamServer private constructor(
         } catch (_: Exception) {
             port
         }
-        val safeName = fileName.replace(" ", "%20")
+        val safeName = android.net.Uri.encode(fileName)
         return "http://127.0.0.1:$actualPort/stream/$sessionToken/$downloadId/$safeName"
     }
 
@@ -169,7 +169,8 @@ class LocalStreamServer private constructor(
             Log.d(TAG, "Stream Request: $requestLine")
 
             val parts = requestLine.split(" ")
-            if (parts.size < 2 || parts[0] != "GET") {
+            val isHead = parts.size >= 2 && parts[0] == "HEAD"
+            if (parts.size < 2 || (parts[0] != "GET" && !isHead)) {
                 sendError(rawOutput, 400, "Bad Request")
                 return@withContext
             }
@@ -185,7 +186,7 @@ class LocalStreamServer private constructor(
             }
 
             // Expected path: /stream/{sessionToken}/{downloadId}/{fileName}
-            val path = parts[1]
+            val path = parts[1].substringBefore("?").substringBefore("#")
             val segments = path.split("/").filter { it.isNotBlank() }
             if (segments.size < 3 || segments[0] != "stream") {
                 sendError(rawOutput, 404, "Not Found")
@@ -211,7 +212,7 @@ class LocalStreamServer private constructor(
                 return@withContext
             }
 
-            serveMedia(client, rawOutput, item, rangeHeader)
+            serveMedia(client, rawOutput, item, rangeHeader, isHead)
         } catch (e: Exception) {
             Log.w(TAG, "Client streaming disconnected: ${e.message}")
         } finally {
@@ -255,7 +256,8 @@ class LocalStreamServer private constructor(
         client: Socket,
         output: OutputStream,
         item: com.example.speeddown.data.DownloadItem,
-        rangeHeader: String?
+        rangeHeader: String?,
+        isHead: Boolean = false
     ) {
         val targetFile = File(item.filePath)
         val singlePart = File(item.filePath + ".part")
@@ -318,6 +320,7 @@ class LocalStreamServer private constructor(
 
         output.write(responseHeader.toByteArray(Charsets.UTF_8))
         output.flush()
+        if (isHead) return
 
         // Stream data bytes with multi-part virtual file resolution and live polling
         val buffer = ByteArray(64 * 1024)
@@ -328,9 +331,9 @@ class LocalStreamServer private constructor(
         try {
             while (currentOffset <= endByte && !client.isClosed) {
                 val res = resolveVirtualFile(item.filePath, currentOffset, chunkSize, threadCount, totalSize)
-                val activeFile = res.file
-                val targetOffset = res.offsetInFile
-                val partLimit = res.maxLimitInPart
+                var activeFile = res.file
+                var targetOffset = res.offsetInFile
+                var partLimit = res.maxLimitInPart
 
                 if (activeFile == null || !activeFile.exists()) {
                     // Wait up to 3 seconds for downloader to create part
@@ -338,26 +341,41 @@ class LocalStreamServer private constructor(
                     while (waited < 30 && !client.isClosed) {
                         delay(100)
                         waited++
-                        val check = resolveVirtualFile(item.filePath, currentOffset, chunkSize, threadCount, totalSize).file
-                        if (check != null && check.exists() && check.length() > targetOffset) {
+                        val check = resolveVirtualFile(item.filePath, currentOffset, chunkSize, threadCount, totalSize)
+                        val checkFile = check.file
+                        if (checkFile != null && checkFile.exists() && checkFile.length() > check.offsetInFile) {
+                            activeFile = checkFile
+                            targetOffset = check.offsetInFile
+                            partLimit = check.maxLimitInPart
                             break
                         }
                     }
                 }
 
-                val currentFile = resolveVirtualFile(item.filePath, currentOffset, chunkSize, threadCount, totalSize).file
+                val currentRes = resolveVirtualFile(item.filePath, currentOffset, chunkSize, threadCount, totalSize)
+                var currentFile = currentRes.file
+                targetOffset = currentRes.offsetInFile
+                partLimit = currentRes.maxLimitInPart
                 if (currentFile == null || !currentFile.exists()) {
                     break
                 }
 
-                // If downloader hasn't written bytes up to targetOffset yet, poll briefly
+                // If downloader hasn't written bytes up to targetOffset yet, poll briefly and re-resolve in case parts merged
                 if (currentFile.length() <= targetOffset) {
                     var waited = 0
-                    while (waited < 40 && !client.isClosed && currentFile.length() <= targetOffset) {
+                    while (waited < 40 && !client.isClosed) {
+                        val rechecked = resolveVirtualFile(item.filePath, currentOffset, chunkSize, threadCount, totalSize)
+                        val recheckedFile = rechecked.file
+                        if (recheckedFile != null && recheckedFile.exists() && recheckedFile.length() > rechecked.offsetInFile) {
+                            currentFile = recheckedFile
+                            targetOffset = rechecked.offsetInFile
+                            partLimit = rechecked.maxLimitInPart
+                            break
+                        }
                         delay(100)
                         waited++
                     }
-                    if (currentFile.length() <= targetOffset) {
+                    if (currentFile == null || !currentFile.exists() || currentFile.length() <= targetOffset) {
                         break
                     }
                 }

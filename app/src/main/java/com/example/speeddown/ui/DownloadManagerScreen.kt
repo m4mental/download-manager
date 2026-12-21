@@ -71,6 +71,7 @@ fun DownloadManagerScreen(viewModel: DownloadViewModel) {
     var showBrowser by rememberSaveable { mutableStateOf(false) }
     var navigatedFromBrowser by rememberSaveable { mutableStateOf(false) }
     var showSettingsScreen by rememberSaveable { mutableStateOf(false) }
+    var showYouTubeSheet by remember { mutableStateOf(false) }
 
     // When user jumped from browser to downloads screen, back gesture returns smoothly back to browser!
     BackHandler(enabled = !showBrowser && !showSettingsScreen && navigatedFromBrowser) {
@@ -94,7 +95,7 @@ fun DownloadManagerScreen(viewModel: DownloadViewModel) {
                 if (YouTubeExtractorEngine.isYouTubeUrl(url)) {
                     showBrowser = false
                     viewModel.extractYouTubeMedia(url)
-                    // Note: YouTube sheet will show
+                    showYouTubeSheet = true
                 } else {
                     viewModel.addDownload(url, name, threads)
                     android.widget.Toast.makeText(context, "Added to SpeedDown: $name", android.widget.Toast.LENGTH_SHORT).show()
@@ -121,7 +122,6 @@ fun DownloadManagerScreen(viewModel: DownloadViewModel) {
 
     var showAddDialog by remember { mutableStateOf(false) }
     var initialUrlForDialog by remember { mutableStateOf<String?>(null) }
-    var showYouTubeSheet by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
     var errorDetailItem by remember { mutableStateOf<DownloadItem?>(null) }
     var deleteTargetItem by remember { mutableStateOf<DownloadItem?>(null) }
@@ -535,7 +535,7 @@ fun DownloadManagerScreen(viewModel: DownloadViewModel) {
             onAdd = { url, name, threads ->
                 val clean = url.trim()
                 val existingRevivable = downloads.firstOrNull {
-                    (it.url.equals(clean, ignoreCase = true) || it.fileName.equals(name.trim(), ignoreCase = true)) &&
+                    it.url.equals(clean, ignoreCase = true) &&
                     (it.status == DownloadStatus.CANCELLED || it.status == DownloadStatus.FAILED || it.status == DownloadStatus.PAUSED)
                 }
                 if (existingRevivable != null) {
@@ -598,11 +598,19 @@ fun DownloadManagerScreen(viewModel: DownloadViewModel) {
                 pendingDownloadData = null
             },
             onOpenExisting = {
+                val ext = dupFile.extension.lowercase()
+                val detectedCategory = when (ext) {
+                    "mp4", "mkv", "webm", "avi", "mov", "flv", "3gp", "ts" -> "Videos"
+                    "mp3", "m4a", "wav", "flac", "aac", "ogg", "opus" -> "Music"
+                    "zip", "rar", "7z", "tar", "gz", "apk", "xapk", "iso", "bin" -> "Archives"
+                    "pdf", "epub", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt" -> "Documents"
+                    else -> "Files"
+                }
                 val dummyItem = DownloadItem(
                     url = pendingDownloadData?.first ?: "",
                     fileName = dupFile.name,
                     filePath = dupFile.absolutePath,
-                    category = "Videos"
+                    category = detectedCategory
                 )
                 viewModel.open(dummyItem)
                 duplicateWarningFile = null
@@ -610,7 +618,7 @@ fun DownloadManagerScreen(viewModel: DownloadViewModel) {
             },
             onOverwrite = {
                 pendingDownloadData?.let { (u, n, t) ->
-                    viewModel.addDownload(u, n, t)
+                    viewModel.addDownload(u, n, t, overwriteExisting = true)
                 }
                 duplicateWarningFile = null
                 pendingDownloadData = null

@@ -46,7 +46,7 @@ class TorrentEngine(
             try {
                 val uri = Uri.parse(magnetUri)
                 val xt = uri.getQueryParameter("xt") ?: return null
-                val infoHash = xt.substringAfter("urn:btih:").uppercase()
+                val infoHash = xt.replace(Regex("(?i)^urn:btih:"), "").uppercase()
                 val dn = uri.getQueryParameter("dn")?.let {
                     try { URLDecoder.decode(it, "UTF-8") } catch (_: Exception) { it }
                 } ?: "Torrent_$infoHash"
@@ -272,17 +272,40 @@ class TorrentEngine(
             val normalizedExpected = normalizeInfoHashToHex(expectedInfoHash)
             return calculatedHex.equals(normalizedExpected, ignoreCase = true)
         }
+
+        private val cancelFlags = ConcurrentHashMap<Long, AtomicBoolean>()
+        private val pauseFlags = ConcurrentHashMap<Long, AtomicBoolean>()
+        private val activeJobs = ConcurrentHashMap<Long, Job>()
+        private val activeTokens = ConcurrentHashMap<Long, String>()
+        private val activeCalls = ConcurrentHashMap<Long, MutableList<okhttp3.Call>>()
+
+        private fun cancelOngoingCalls(downloadId: Long) {
+            val calls = activeCalls[downloadId]?.toList()
+            calls?.forEach { call ->
+                try { call.cancel() } catch (_: Exception) {}
+            }
+            activeCalls.remove(downloadId)
+        }
+
+        suspend fun cancelAndJoin(downloadId: Long) {
+            cancelFlags[downloadId]?.set(true)
+            cancelOngoingCalls(downloadId)
+            val job = activeJobs[downloadId]
+            job?.cancel()
+            job?.join()
+            if (job == null || activeJobs.remove(downloadId, job)) {
+                if (activeJobs[downloadId] == null) {
+                    activeTokens.remove(downloadId)
+                    cancelFlags.remove(downloadId)
+                    pauseFlags.remove(downloadId)
+                    activeCalls.remove(downloadId)
+                }
+            }
+        }
     }
 
-    private val cancelFlags = ConcurrentHashMap<Long, AtomicBoolean>()
-    private val pauseFlags = ConcurrentHashMap<Long, AtomicBoolean>()
-    private val activeJobs = ConcurrentHashMap<Long, Job>()
-    private val activeTokens = ConcurrentHashMap<Long, String>()
-
     suspend fun cancelAndJoinTorrent(downloadId: Long) {
-        cancelFlags[downloadId]?.set(true)
-        val job = activeJobs.remove(downloadId)
-        job?.cancelAndJoin()
+        cancelAndJoin(downloadId)
     }
 
     fun startTorrentDownload(
@@ -313,6 +336,7 @@ class TorrentEngine(
                     activeJobs.remove(item.id)
                     cancelFlags.remove(item.id)
                     pauseFlags.remove(item.id)
+                    activeCalls.remove(item.id)
                 }
             }
         }
@@ -321,10 +345,14 @@ class TorrentEngine(
 
     fun pauseTorrent(downloadId: Long) {
         pauseFlags[downloadId]?.set(true)
+        cancelOngoingCalls(downloadId)
+        activeJobs[downloadId]?.cancel()
     }
 
     fun cancelTorrent(downloadId: Long) {
         cancelFlags[downloadId]?.set(true)
+        cancelOngoingCalls(downloadId)
+        activeJobs[downloadId]?.cancel()
     }
 
     private suspend fun performTorrentDownload(
@@ -364,10 +392,18 @@ class TorrentEngine(
                     .url(cacheUrl)
                     .header("User-Agent", MultiThreadDownloader.BROWSER_USER_AGENT)
                     .build()
-                okHttpClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        torrentBytes = resp.body?.bytes()
+                val call = okHttpClient.newCall(req)
+                activeCalls.computeIfAbsent(item.id) {
+                    java.util.Collections.synchronizedList(mutableListOf())
+                }.add(call)
+                try {
+                    call.execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            torrentBytes = resp.body?.bytes()
+                        }
                     }
+                } finally {
+                    activeCalls[item.id]?.remove(call)
                 }
                 val currentBytes = torrentBytes
                 if (currentBytes != null && currentBytes.isNotEmpty()) break
@@ -406,8 +442,7 @@ class TorrentEngine(
             // Metadata-only: set record name and filePath to the saved .torrent file
             store.updateFileLocation(item.id, torrentSaveFile.name, torrentSaveFile.absolutePath)
             store.updateTotalSize(item.id, torrentSaveFile.length())
-            store.updateProgress(item.id, torrentSaveFile.length(), 0L, DownloadStatus.COMPLETED, listOf(1.0f))
-            store.markCompleted(item.id)
+            store.updateProgress(item.id, torrentSaveFile.length(), 0L, DownloadStatus.DOWNLOADING, listOf(1.0f))
             onProgress(torrentSaveFile.length(), 0L, listOf(1.0f))
             onComplete()
         } else {
@@ -431,46 +466,58 @@ class TorrentEngine(
                 .header("User-Agent", MultiThreadDownloader.BROWSER_USER_AGENT)
                 .build()
 
-            okHttpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    onError("HTTP ${resp.code}: Failed to download .torrent file")
-                    return
-                }
-                val body = resp.body ?: run {
-                    onError("Empty response body from torrent server")
-                    return
-                }
+            val call = okHttpClient.newCall(req)
+            activeCalls.computeIfAbsent(item.id) {
+                java.util.Collections.synchronizedList(mutableListOf())
+            }.add(call)
+            try {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        onError("HTTP ${resp.code}: Failed to download .torrent file")
+                        return
+                    }
+                    val body = resp.body ?: run {
+                        onError("Empty response body from torrent server")
+                        return
+                    }
 
-                val total = body.contentLength().coerceAtLeast(1L)
-                store.updateTotalSize(item.id, total)
+                    val total = body.contentLength()
+                    if (total > 0) {
+                        store.updateTotalSize(item.id, total)
+                    }
 
-                var readSoFar = 0L
-                val buffer = ByteArray(65536)
-                FileOutputStream(targetFile).use { output ->
-                    body.byteStream().use { input ->
-                        while (!cancelFlag.get() && !pauseFlag.get()) {
-                            val r = input.read(buffer)
-                            if (r == -1) break
-                            output.write(buffer, 0, r)
-                            readSoFar += r
-                            val ratio = readSoFar.toFloat() / total.toFloat()
-                            onProgress(readSoFar, 0L, listOf(ratio))
+                    var readSoFar = 0L
+                    val buffer = ByteArray(65536)
+                    FileOutputStream(targetFile).use { output ->
+                        body.byteStream().use { input ->
+                            while (!cancelFlag.get() && !pauseFlag.get()) {
+                                val r = input.read(buffer)
+                                if (r == -1) break
+                                output.write(buffer, 0, r)
+                                readSoFar += r
+                                val ratio = if (total > 0) readSoFar.toFloat() / total.toFloat() else 0f
+                                onProgress(readSoFar, 0L, listOf(ratio))
+                            }
                         }
                     }
-                }
 
-                if (cancelFlag.get()) {
-                    targetFile.delete()
-                    store.updateStatus(item.id, DownloadStatus.CANCELLED)
-                    return
-                }
-                if (pauseFlag.get()) {
-                    store.updateStatus(item.id, DownloadStatus.PAUSED)
-                    return
-                }
+                    if (cancelFlag.get()) {
+                        targetFile.delete()
+                        store.updateStatus(item.id, DownloadStatus.CANCELLED)
+                        return
+                    }
+                    if (pauseFlag.get()) {
+                        store.updateStatus(item.id, DownloadStatus.PAUSED)
+                        return
+                    }
 
-                store.markCompleted(item.id)
-                onComplete()
+                    if (total <= 0) {
+                        store.updateTotalSize(item.id, targetFile.length())
+                    }
+                    onComplete()
+                }
+            } finally {
+                activeCalls[item.id]?.remove(call)
             }
         } catch (e: Exception) {
             onError("Failed to download .torrent: ${e.message}")
@@ -546,7 +593,6 @@ class TorrentEngine(
                     return
                 }
 
-                store.markCompleted(item.id)
                 onComplete()
             }
         } catch (e: Exception) {

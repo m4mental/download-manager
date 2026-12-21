@@ -71,11 +71,14 @@ class HlsDownloader(
             val job = activeJobs[downloadId]
             job?.cancel()
             job?.join()
-            activeJobs.remove(downloadId, job)
-            activeOwnershipTokens.remove(downloadId)
-            cancelFlags.remove(downloadId)
-            pauseFlags.remove(downloadId)
-            activeCalls.remove(downloadId)
+            if (job == null || activeJobs.remove(downloadId, job)) {
+                if (activeJobs[downloadId] == null) {
+                    activeOwnershipTokens.remove(downloadId)
+                    cancelFlags.remove(downloadId)
+                    pauseFlags.remove(downloadId)
+                    activeCalls.remove(downloadId)
+                }
+            }
         }
 
         suspend fun pauseAndJoin(downloadId: Long) {
@@ -84,11 +87,14 @@ class HlsDownloader(
             val job = activeJobs[downloadId]
             job?.cancel()
             job?.join()
-            activeJobs.remove(downloadId, job)
-            activeOwnershipTokens.remove(downloadId)
-            cancelFlags.remove(downloadId)
-            pauseFlags.remove(downloadId)
-            activeCalls.remove(downloadId)
+            if (job == null || activeJobs.remove(downloadId, job)) {
+                if (activeJobs[downloadId] == null) {
+                    activeOwnershipTokens.remove(downloadId)
+                    cancelFlags.remove(downloadId)
+                    pauseFlags.remove(downloadId)
+                    activeCalls.remove(downloadId)
+                }
+            }
         }
 
         fun cancelOngoingCalls(downloadId: Long) {
@@ -281,7 +287,6 @@ class HlsDownloader(
         cancelFlags[downloadId]?.set(true)
         cancelOngoingCalls(downloadId)
         activeJobs[downloadId]?.cancel()
-        activeJobs.remove(downloadId)
     }
 
     private suspend fun performHlsDownload(
@@ -371,8 +376,9 @@ class HlsDownloader(
 
         val downloadedBytes = AtomicLong(0L)
         val completedSegments = AtomicLong(0L)
-        var lastSpeedTime = System.currentTimeMillis()
-        var lastSpeedBytes = 0L
+        val lastSpeedTime = AtomicLong(System.currentTimeMillis())
+        val lastSpeedBytes = AtomicLong(0L)
+        val lastSpeed = AtomicLong(0L)
 
         // Track completed segments on resume
         segments.forEach { seg ->
@@ -412,12 +418,16 @@ class HlsDownloader(
                             }
 
                             val now = System.currentTimeMillis()
-                            val elapsed = (now - lastSpeedTime).coerceAtLeast(1)
+                            val prevTime = lastSpeedTime.get()
+                            val elapsed = (now - prevTime).coerceAtLeast(1)
                             val currBytes = downloadedBytes.get()
-                            val speed = ((currBytes - lastSpeedBytes) * 1000L) / elapsed
-                            if (elapsed >= 500) {
-                                lastSpeedTime = now
-                                lastSpeedBytes = currBytes
+                            val speed = if (elapsed >= 500 && lastSpeedTime.compareAndSet(prevTime, now)) {
+                                val prevBytes = lastSpeedBytes.getAndSet(currBytes)
+                                val calculated = (((currBytes - prevBytes).coerceAtLeast(0L)) * 1000L) / elapsed
+                                lastSpeed.set(calculated)
+                                calculated
+                            } else {
+                                lastSpeed.get()
                             }
 
                             val progRatio = completedSegments.get().toFloat() / totalSegments.toFloat()
@@ -488,7 +498,6 @@ class HlsDownloader(
         // Clean up temporary segment files
         partFolder.deleteRecursively()
         store.updateTotalSize(item.id, targetFile.length())
-        store.markCompleted(item.id)
         onComplete()
     }
 
@@ -618,6 +627,7 @@ class HlsDownloader(
         var currentInitUrl: String? = null
         var nextByteRangeOffset: Long? = null
         var nextByteRangeLength: Long? = null
+        var lastByteRangeEnd: Long = 0L
         var mediaSequence = 0L
 
         for (line in text.lines()) {
@@ -652,7 +662,11 @@ class HlsDownloader(
                 val rangeStr = trimmed.substringAfter(":")
                 val parts = rangeStr.split("@")
                 nextByteRangeLength = parts.getOrNull(0)?.toLongOrNull()
-                nextByteRangeOffset = parts.getOrNull(1)?.toLongOrNull()
+                val explicitOffset = parts.getOrNull(1)?.toLongOrNull()
+                nextByteRangeOffset = explicitOffset ?: lastByteRangeEnd
+                if (nextByteRangeLength != null && nextByteRangeLength > 0) {
+                    lastByteRangeEnd = nextByteRangeOffset + nextByteRangeLength
+                }
             } else if (trimmed.isNotBlank() && !trimmed.startsWith("#")) {
                 val fullUrl = resolveUrl(baseUrl, trimmed)
                 val iv = currentIv ?: if (currentKeyUrl != null) createMediaSequenceIv(mediaSequence + idx) else null

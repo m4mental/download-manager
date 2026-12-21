@@ -118,7 +118,7 @@ class GeckoTabSession(
                 }
 
                 // Block rogue popups, ad popunders, and app-store hijacking intents
-                if (browserSettings.blockPopups && (AdBlockEngine.isAd(uri) || AdBlockEngine.isRogueRedirect(uri))) {
+                if (currentBrowserSettings.blockPopups && (AdBlockEngine.isAd(uri) || AdBlockEngine.isRogueRedirect(uri))) {
                     android.util.Log.d("UBLOCK_STATUS", "Blocked rogue new session popup: $uri")
                     AdBlockEngine.recordBlock()
                     mainHandler.post { onAdBlocked() }

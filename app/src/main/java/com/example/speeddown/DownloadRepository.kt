@@ -95,10 +95,11 @@ class DownloadRepository(private val context: Context) {
         fileName: String,
         threads: Int = 4,
         audioUrl: String? = null,
-        originalUrl: String? = null
+        originalUrl: String? = null,
+        overwriteExisting: Boolean = false
     ) {
         appScope.launch {
-            addDownload(url, fileName, threads, audioUrl, originalUrl)
+            addDownload(url, fileName, threads, audioUrl, originalUrl, overwriteExisting)
         }
     }
 
@@ -113,18 +114,16 @@ class DownloadRepository(private val context: Context) {
         fileName: String,
         threads: Int = 4,
         audioUrl: String? = null,
-        originalUrl: String? = null
+        originalUrl: String? = null,
+        overwriteExisting: Boolean = false
     ): Long = withContext(Dispatchers.IO + NonCancellable) {
         val cleanUrl = url.trim()
 
         // 1. Auto-revive / Restart check:
-        // If the user previously cancelled, paused, or had a failure on this exact URL or filename,
-        // revive and restart it directly instead of creating a conflicting duplicate or stalling.
-        val allDownloads = store.getAllDownloads()
-        val existingItem = allDownloads.firstOrNull {
-            it.url.equals(cleanUrl, ignoreCase = true) ||
-            (!originalUrl.isNullOrBlank() && it.originalUrl.equals(originalUrl, ignoreCase = true)) ||
-            (it.fileName.equals(fileName.trim(), ignoreCase = true) && (it.status == DownloadStatus.CANCELLED || it.status == DownloadStatus.FAILED))
+        // Only revive an existing entry when the exact URL matches (never merge different URLs by filename/originalUrl).
+        val allDownloads = store.getAll()
+        val existingItem = if (overwriteExisting) null else allDownloads.firstOrNull {
+            it.url.equals(cleanUrl, ignoreCase = true)
         }
 
         if (existingItem != null) {
@@ -195,9 +194,15 @@ class DownloadRepository(private val context: Context) {
         }
         if (!targetDir.exists()) targetDir.mkdirs()
 
-        // Reserve a unique destination filename on insert. Check store records and the filesystem.
-        val existingNames = store.getAllDownloads().map { it.fileName.lowercase() }.toSet()
-        val uniqueFileName = generateUniqueFileName(sanitizedFileName, targetDir, existingNames)
+        // Reserve a unique destination filename on insert unless overwriting an existing file.
+        val uniqueFileName = if (overwriteExisting) {
+            val target = File(targetDir, sanitizedFileName)
+            if (target.exists()) target.delete()
+            sanitizedFileName
+        } else {
+            val existingNames = allDownloads.map { it.fileName.lowercase() }.toSet()
+            generateUniqueFileName(sanitizedFileName, targetDir, existingNames)
+        }
         val filePath = "${targetDir.absolutePath}/$uniqueFileName"
 
         val item = DownloadItem(
@@ -222,18 +227,14 @@ class DownloadRepository(private val context: Context) {
         val sanitized = fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
         val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
         val appExtDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-        val candidateDirs = listOfNotNull(
-            File(publicDir, "SpeedDown/Videos"),
-            File(publicDir, "SpeedDown/Music"),
-            File(publicDir, "SpeedDown/Archives"),
-            File(publicDir, "SpeedDown/Documents"),
-            File(publicDir, "SpeedDown/Files"),
-            File(publicDir, "SpeedDown/Torrents"),
-            File(publicDir, "SpeedDown"),
-            publicDir,
-            appExtDir
+        val baseDirs = listOfNotNull(publicDir, appExtDir)
+        val subDirs = listOf(
+            "SpeedDown/Videos", "SpeedDown/Music", "SpeedDown/Archives",
+            "SpeedDown/Documents", "SpeedDown/Files", "SpeedDown/Torrents", "SpeedDown", ""
         )
-        return candidateDirs.map { File(it, sanitized) }.firstOrNull { it.exists() && it.length() > 0 }
+        return baseDirs.flatMap { base ->
+            subDirs.map { sub -> if (sub.isEmpty()) base else File(base, sub) }
+        }.map { File(it, sanitized) }.firstOrNull { it.exists() && it.length() > 0 }
     }
 
     suspend fun refreshDownloadUrl(downloadId: Long, newUrl: String) {
@@ -284,7 +285,10 @@ class DownloadRepository(private val context: Context) {
 
     suspend fun calculateStorageBreakdown(): StorageBreakdown = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        val speedDownDir = File(publicDir, "SpeedDown")
+        val appExtDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+        val speedDownDirs = listOfNotNull(publicDir, appExtDir)
+            .map { File(it, "SpeedDown") }
+            .distinctBy { it.absolutePath }
         var vBytes = 0L
         var mBytes = 0L
         var aBytes = 0L
@@ -292,19 +296,21 @@ class DownloadRepository(private val context: Context) {
         var oBytes = 0L
         var partBytes = 0L
 
-        if (speedDownDir.exists()) {
-            speedDownDir.walkTopDown().forEach { file ->
-                if (file.isFile) {
-                    val len = file.length()
-                    if (isExactNumberedPartFileName(file.name)) {
-                        partBytes += len
-                    } else {
-                        when (determineCategory(file.name)) {
-                            "Videos" -> vBytes += len
-                            "Music" -> mBytes += len
-                            "Archives" -> aBytes += len
-                            "Documents" -> dBytes += len
-                            else -> oBytes += len
+        for (speedDownDir in speedDownDirs) {
+            if (speedDownDir.exists()) {
+                speedDownDir.walkTopDown().forEach { file ->
+                    if (file.isFile) {
+                        val len = file.length()
+                        if (isExactNumberedPartFileName(file.name) || file.name.endsWith(".helper")) {
+                            partBytes += len
+                        } else {
+                            when (determineCategory(file.name)) {
+                                "Videos" -> vBytes += len
+                                "Music" -> mBytes += len
+                                "Archives" -> aBytes += len
+                                "Documents" -> dBytes += len
+                                else -> oBytes += len
+                            }
                         }
                     }
                 }
@@ -316,21 +322,29 @@ class DownloadRepository(private val context: Context) {
 
     suspend fun cleanupOrphanedParts(): Int = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        val speedDownDir = File(publicDir, "SpeedDown")
+        val appExtDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+        val speedDownDirs = listOfNotNull(publicDir, appExtDir)
+            .map { File(it, "SpeedDown") }
+            .distinctBy { it.absolutePath }
         var deletedCount = 0
         // Protect DOWNLOADING, PAUSED, QUEUED, and FAILED records during orphan cleanup
         val baseProtectedPaths = store.getProtectedFilePaths()
         val protectedPaths = baseProtectedPaths.flatMap { path ->
             listOf(path, "$path.video.tmp", "$path.audio.tmp")
         }.toSet()
-        if (speedDownDir.exists()) {
-            speedDownDir.walkTopDown().forEach { file ->
-                if (file.isFile && isExactNumberedPartFileName(file.name)) {
-                    val isProtected = isProtectedPartFile(file, protectedPaths)
-                    if (!isProtected) {
-                        try {
-                            if (file.delete()) deletedCount++
-                        } catch (_: Exception) {}
+        for (speedDownDir in speedDownDirs) {
+            if (speedDownDir.exists()) {
+                speedDownDir.walkTopDown().forEach { file ->
+                    if (file.isFile && (isExactNumberedPartFileName(file.name) || file.name.endsWith(".helper"))) {
+                        val checkFile = if (file.name.endsWith(".helper")) {
+                            File(file.parentFile, file.name.removeSuffix(".helper"))
+                        } else file
+                        val isProtected = isProtectedPartFile(checkFile, protectedPaths)
+                        if (!isProtected) {
+                            try {
+                                if (file.delete()) deletedCount++
+                            } catch (_: Exception) {}
+                        }
                     }
                 }
             }
@@ -342,9 +356,14 @@ class DownloadRepository(private val context: Context) {
         var count = 0
         for (u in urls) {
             val clean = u.trim()
-            if (clean.startsWith("http://") || clean.startsWith("https://")) {
-                val candidateName = clean.substringAfterLast("/").substringBefore("?").substringBefore("#")
-                    .ifBlank { "download_${System.currentTimeMillis()}_$count" }
+            if (clean.startsWith("http://") || clean.startsWith("https://") || com.example.speeddown.engine.TorrentEngine.isMagnet(clean)) {
+                val candidateName = if (com.example.speeddown.engine.TorrentEngine.isMagnet(clean)) {
+                    com.example.speeddown.engine.TorrentEngine.parseMagnet(clean)?.displayName
+                        ?: "torrent_${System.currentTimeMillis()}_$count"
+                } else {
+                    clean.substringAfterLast("/").substringBefore("?").substringBefore("#")
+                        .ifBlank { "download_${System.currentTimeMillis()}_$count" }
+                }
                 addDownload(clean, candidateName, threads)
                 count++
             }
@@ -382,7 +401,8 @@ class DownloadRepository(private val context: Context) {
     suspend fun resumeDownload(item: DownloadItem) = withContext(Dispatchers.IO + NonCancellable) {
         val file = File(item.filePath)
         val parent = file.parentFile
-        val correctedItem = if (parent == null || !parent.canWrite()) {
+        val parentWritable = parent != null && (parent.canWrite() || (!parent.exists() && parent.mkdirs() && parent.canWrite()))
+        val correctedItem = if (!parentWritable) {
             val appExtDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
             if (appExtDir != null) {
                 val newPath = "${appExtDir.absolutePath}/${item.fileName}"
@@ -416,7 +436,12 @@ class DownloadRepository(private val context: Context) {
                 }
                 val oldParent = oldTarget.parentFile
                 if (oldParent != null && oldParent.exists()) {
-                    val partFiles = oldParent.listFiles { f -> f.name.startsWith(oldTarget.name + ".part") } ?: emptyArray()
+                    val partPrefixes = listOf(
+                        "${oldTarget.name}.part",
+                        "${oldTarget.name}.video.tmp.part",
+                        "${oldTarget.name}.audio.tmp.part"
+                    )
+                    val partFiles = oldParent.listFiles { f -> partPrefixes.any { f.name.startsWith(it) } } ?: emptyArray()
                     for (pf in partFiles) {
                         val suffix = pf.name.substringAfter(oldTarget.name)
                         val newPf = File(newTarget.parentFile, "${newTarget.name}$suffix")
@@ -466,7 +491,7 @@ class DownloadRepository(private val context: Context) {
                     File("$newBase.video.tmp").delete()
                     File("$newBase.audio.tmp").delete()
                 } catch (_: Exception) {}
-                store.updateProgress(correctedItem.id, 0L, 0L, DownloadStatus.DOWNLOADING, emptyList())
+                store.updateProgress(correctedItem.id, 0L, 0L, DownloadStatus.DOWNLOADING, emptyList(), forceReset = true)
             }
         }
 
@@ -488,9 +513,10 @@ class DownloadRepository(private val context: Context) {
         // 2. Stop running engines and notify service
         com.example.speeddown.engine.MultiThreadDownloader.cancelAndJoin(item.id)
         com.example.speeddown.engine.HlsDownloader.cancelAndJoin(item.id)
+        com.example.speeddown.engine.TorrentEngine.cancelAndJoin(item.id)
         startServiceAction(DownloadService.ACTION_CANCEL, item.id)
 
-        // 3. Delete target, HTTP parts, HLS _parts, .video.tmp, .audio.tmp, and .torrent sidecar on IO thread pool
+        // 3. Delete target, HTTP parts, HLS _parts, .video.tmp, .audio.tmp, .helper, and .torrent sidecar on IO thread pool
         if (deleteFile) {
             try {
                 val file = File(item.filePath)
@@ -499,8 +525,13 @@ class DownloadRepository(private val context: Context) {
                 val singlePart = File("${item.filePath}.part")
                 if (singlePart.exists()) singlePart.delete()
 
+                val tempPrefixes = listOf(
+                    "${file.name}.part",
+                    "${file.name}.video.tmp.part",
+                    "${file.name}.audio.tmp.part"
+                )
                 file.parentFile?.listFiles { f ->
-                    f.name.startsWith(file.name + ".part")
+                    tempPrefixes.any { f.name.startsWith(it) }
                 }?.forEach { f ->
                     try { f.delete() } catch (_: Exception) {}
                 }
